@@ -15,7 +15,7 @@ from typing import AsyncIterator
 import numpy as np
 
 from app.audio import to_wav_bytes
-from app.backends.base import ChatBackend, Turn
+from app.backends.base import ChatBackend, Media, Turn, turn_images
 from app.config import Settings
 
 
@@ -77,9 +77,11 @@ class TransformersBackend(ChatBackend):
     def _build_messages(
         self, system_prompt: str, history: list[Turn], audio_paths: dict[int, str],
         user_audio_path: str, instruction: str,
-        image_paths: dict[int, str] | None = None, user_image_path: str | None = None,
+        image_paths: dict[int, str] | None = None,
+        user_images: list[tuple[str | None, str]] | None = None,
         user_text: str | None = None,
     ) -> list[dict]:
+        """``user_images``: (label, path) pairs of the current turn, in order."""
         image_paths = image_paths or {}
         messages: list[dict] = [
             {"role": "system", "content": [{"type": "text", "text": system_prompt}]}
@@ -100,15 +102,22 @@ class TransformersBackend(ChatBackend):
         if user_text:
             # Cascade: the transcript stands in for the audio.
             cur: list[dict] = [{"type": "text", "text": f"{instruction}\n{user_text}" if instruction else user_text}]
-            if user_image_path is not None:
-                cur.append({"type": "image", "image": user_image_path})
+            cur.extend(self._image_parts(user_images))
         else:
             cur = [{"type": "text", "text": instruction or "Respond to the audio."}]
-            if user_image_path is not None:
-                cur.append({"type": "image", "image": user_image_path})  # image after text, before audio
+            cur.extend(self._image_parts(user_images))  # images after text, before audio
             cur.append({"type": "audio", "audio": user_audio_path})  # audio last
         messages.append({"role": "user", "content": cur})
         return messages
+
+    @staticmethod
+    def _image_parts(user_images: list[tuple[str | None, str]] | None) -> list[dict]:
+        parts: list[dict] = []
+        for label, path in user_images or []:
+            if label:
+                parts.append({"type": "text", "text": label})
+            parts.append({"type": "image", "image": path})
+        return parts
 
     async def stream(
         self,
@@ -119,7 +128,10 @@ class TransformersBackend(ChatBackend):
         max_new_tokens: int,
         user_image: bytes | None = None,
         user_text: str | None = None,
+        media: Media | None = None,
     ) -> AsyncIterator[str]:
+        # Several (labelled) images work here; a vision budget and video need
+        # BACKEND=vllm, and the gateway refuses them for this backend.
         import torch
         from transformers import StoppingCriteria, StoppingCriteriaList, TextIteratorStreamer
 
@@ -148,9 +160,9 @@ class TransformersBackend(ChatBackend):
             audio_paths = {i: _write(t.audio) for i, t in enumerate(history) if t.audio is not None}
             image_paths = {i: _write_image(t.image) for i, t in enumerate(history) if t.image is not None}
             user_path = _write(user_audio)
-            user_image_path = _write_image(user_image) if user_image is not None else None
+            user_images = [(label, _write_image(img)) for label, img in turn_images(user_image, media)]
             messages = self._build_messages(
-                system_prompt, history, audio_paths, user_path, instruction, image_paths, user_image_path,
+                system_prompt, history, audio_paths, user_path, instruction, image_paths, user_images,
                 user_text,
             )
 
