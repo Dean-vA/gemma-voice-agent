@@ -13,7 +13,7 @@ import numpy as np
 from openai import AsyncOpenAI
 
 from app.audio import to_wav_bytes
-from app.backends.base import ChatBackend, Turn
+from app.backends.base import ChatBackend, Media, Turn, turn_images
 from app.config import Settings
 
 
@@ -27,6 +27,34 @@ def _image_part(image_bytes: bytes) -> dict:
     mime = "image/png" if image_bytes[:8] == b"\x89PNG\r\n\x1a\n" else "image/jpeg"
     b64 = base64.b64encode(image_bytes).decode("ascii")
     return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{b64}"}}
+
+
+def _video_part(media: Media) -> dict:
+    """A video as one ``video_url`` part. JPEG frames go in as vLLM's
+    ``video/jpeg`` data URL (comma-separated base64 frames); a video file keeps
+    its own container type. Gemma 4 turns either into timestamped frames."""
+    if media.video_frames:
+        frames = ",".join(base64.b64encode(f).decode("ascii") for f in media.video_frames)
+        return {"type": "video_url", "video_url": {"url": f"data:video/jpeg;base64,{frames}"}}
+    data = media.video or b""
+    mime = "video/webm" if data[:4] == b"\x1aE\xdf\xa3" else "video/mp4"
+    b64 = base64.b64encode(data).decode("ascii")
+    return {"type": "video_url", "video_url": {"url": f"data:{mime};base64,{b64}"}}
+
+
+def _request_extras(media: Media | None) -> dict:
+    """Per-request vLLM fields for ``media``: the vision budget as
+    ``mm_processor_kwargs`` and the frame rate of JPEG frames as
+    ``media_io_kwargs``. Empty when nothing is asked for, so a plain turn sends
+    exactly what it did before."""
+    extra: dict = {}
+    if media is None:
+        return extra
+    if media.max_soft_tokens is not None:
+        extra["mm_processor_kwargs"] = {"max_soft_tokens": media.max_soft_tokens}
+    if media.video_frames and media.video_fps is not None:
+        extra["media_io_kwargs"] = {"video": {"fps": media.video_fps}}
+    return extra
 
 
 class VLLMBackend(ChatBackend):
@@ -59,6 +87,7 @@ class VLLMBackend(ChatBackend):
     def _build_messages(
         self, system_prompt: str, history: list[Turn], user_audio: np.ndarray,
         instruction: str, user_image: bytes | None = None, user_text: str | None = None,
+        media: Media | None = None,
     ) -> list[dict]:
         sr = self.settings.sample_rate
         messages: list[dict] = [{"role": "system", "content": system_prompt}]
@@ -76,8 +105,12 @@ class VLLMBackend(ChatBackend):
         cur: list[dict] = []
         if instruction:
             cur.append({"type": "text", "text": instruction})
-        if user_image is not None:
-            cur.append(_image_part(user_image))  # image after text, before audio
+        for label, image in turn_images(user_image, media):  # images after text, before audio
+            if label:
+                cur.append({"type": "text", "text": label})
+            cur.append(_image_part(image))
+        if media is not None and media.has_video:
+            cur.append(_video_part(media))
         if user_text:
             cur.append({"type": "text", "text": user_text})  # cascade: the transcript stands in for the audio
         else:
@@ -86,16 +119,16 @@ class VLLMBackend(ChatBackend):
         return messages
 
     def describe_prompt(self, system_prompt, history, user_audio, instruction,
-                        user_image=None, user_text=None) -> list[dict]:
+                        user_image=None, user_text=None, media=None) -> list[dict]:
         """The exact messages ``stream`` sends, with audio/images as placeholders."""
         secs = len(user_audio) / self.settings.sample_rate
         out = []
-        for m in self._build_messages(system_prompt, history, user_audio, instruction, user_image, user_text):
+        placeholder = {"image_url": "[image]", "video_url": "[video]", "input_audio": f"[audio {secs:.1f}s]"}
+        for m in self._build_messages(system_prompt, history, user_audio, instruction, user_image, user_text,
+                                      media):
             c = m["content"]
             if isinstance(c, list):
-                c = " ".join(p["text"] if p["type"] == "text" else
-                             "[image]" if p["type"] == "image_url" else f"[audio {secs:.1f}s]"
-                             for p in c)
+                c = " ".join(p["text"] if p["type"] == "text" else placeholder[p["type"]] for p in c)
             out.append({"role": m["role"], "content": c})
         return out
 
@@ -108,15 +141,19 @@ class VLLMBackend(ChatBackend):
         max_new_tokens: int,
         user_image: bytes | None = None,
         user_text: str | None = None,
+        media: Media | None = None,
     ) -> AsyncIterator[str]:
         await self._ensure_model()
-        messages = self._build_messages(system_prompt, history, user_audio, instruction, user_image, user_text)
+        messages = self._build_messages(system_prompt, history, user_audio, instruction, user_image, user_text,
+                                        media)
+        extra = _request_extras(media)
         resp = await self.client.chat.completions.create(
             model=self.model,
             messages=messages,
             max_tokens=max_new_tokens,
             temperature=0.7,
             stream=True,
+            **({"extra_body": extra} if extra else {}),
         )
         try:
             async for chunk in resp:

@@ -110,9 +110,9 @@ Things that differ from the Docker stack:
 
 | Endpoint        | Purpose                                                            |
 |-----------------|-------------------------------------------------------------------|
-| `POST /chat`        | multipart `audio` (+ optional `session_id`, `instruction`, `image`, `max_new_tokens`) → `{reply, metrics}` |
+| `POST /chat`        | multipart `audio` (+ optional `session_id`, `instruction`, `image`, `max_new_tokens`, and the [visual fields](#several-images-vision-budget-and-video)) → `{reply, metrics}` |
 | `POST /chat/stream` | same input → **SSE** token stream + final metrics                 |
-| `POST /converse`    | same input (+ `engine`) → **SSE** text + sentence-chunked TTS audio |
+| `POST /converse`    | `audio` (+ `session_id`, `instruction`, one `image`, `engine`) → **SSE** text + sentence-chunked TTS audio |
 | `POST /transcribe`  | `audio` + `engine` (`gemma` \| `parakeet`) → `{text, ms}` (+ WER given `reference`) |
 | `WS   /ws/converse` | continuous 16 kHz PCM mic stream in → turn events, text and TTS audio out |
 | `POST /reset`       | clear a session's history                                         |
@@ -132,6 +132,41 @@ structured output, e.g. a JSON scene description of a crowded image:
 ```bash
 curl -F audio=@silence.wav -F llm_input=audio -F max_new_tokens=800 \
      -F image=@crowd.jpg -F instruction="Describe each person as JSON." \
+     http://localhost:8000/chat
+```
+
+### Several images, vision budget and video
+
+`/chat` and `/chat/stream` take more visual input than one still, for scene
+understanding over time. All fields are optional; a request without them behaves
+exactly as before (one `image` still goes in the same way). `/converse` and the voice
+loop are unchanged.
+
+| Field | What it does |
+|---|---|
+| `image` (repeated) | up to 32 images, put in the prompt in the order sent |
+| `image_labels` | JSON list, one short string (≤ 64 chars) per image, put as text right before it, e.g. `["-2.5s", "now"]` |
+| `max_soft_tokens` | vision budget of every image in the request: 70, 140, 280 (server default), 560 or 1120 soft tokens. Fewer = faster and coarser |
+| `video` | one video file (mp4/webm), or up to 32 JPEG frames (repeat the field) |
+| `video_fps` | frame rate of JPEG frames (default 1), used for the timestamps Gemma sees |
+
+The prompt is: instruction, then each label + image, then the video, then the audio
+(or transcript) last. Gemma 4 has no video tower: vLLM cuts a video into
+timestamped frames at 70 soft tokens each (at most 32), so labelled images and a
+video reach the model the same way. `max_soft_tokens` goes to vLLM per request as
+`mm_processor_kwargs`, and JPEG frames as a `video/jpeg` data URL with
+`media_io_kwargs` for the fps. `max_soft_tokens` and `video` need `BACKEND=vllm`;
+the Transformers backend takes several labelled images only.
+
+Mind the context (`--max-model-len 8192`): each image costs its budget plus ~2
+tokens, so 32 images at 280 (about 9000 tokens) don't fit; 32 at 70 (about 2300)
+do. A request that doesn't fit gets a 400 from `/chat`.
+
+```bash
+curl -F audio=@silence.wav -F llm_input=audio -F max_soft_tokens=140 \
+     -F image=@t-5.jpg -F image=@t-2.5.jpg -F image=@t0.jpg \
+     -F 'image_labels=["-5s", "-2.5s", "now"]' \
+     -F instruction="What did the audience do over these five seconds?" \
      http://localhost:8000/chat
 ```
 

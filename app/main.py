@@ -16,13 +16,14 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 
+import openai
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.audio import DecodedAudio, decode_audio, to_wav_bytes
 from app.backends import make_backend
-from app.backends.base import Turn, TurnState
+from app.backends.base import SOFT_TOKEN_BUDGETS, Media, Turn, TurnState
 from app.config import get_settings
 from app.metrics import TurnTimer, gpu_info
 from app.realtime import RealtimeSession
@@ -225,19 +226,22 @@ def _reply_tokens(requested: int | None) -> int:
 
 async def _stream_reply(session_id: str, samples, instruction: str, timer: TurnTimer,
                         state: TurnState, image_bytes: bytes | None = None, user_text: str | None = None,
-                        max_new_tokens: int | None = None):
+                        max_new_tokens: int | None = None, media: Media | None = None):
     """Stream the reply to one spoken turn, collecting chunks in ``state.parts``.
 
-    ``max_new_tokens`` overrides the settings default for this reply only."""
+    ``max_new_tokens`` overrides the settings default for this reply only.
+    ``media`` (several images, a vision budget, a video) replaces ``image_bytes``
+    in the prompt when given."""
     settings = app.state.settings
     history = SESSIONS.setdefault(session_id, [])
     system_prompt = PERSONAS.get(session_id) or settings.system_prompt
     if state.prompt is not None:
         state.prompt[:] = app.state.backend.describe_prompt(
-            system_prompt, history, samples, instruction, user_image=image_bytes, user_text=user_text)
+            system_prompt, history, samples, instruction, user_image=image_bytes, user_text=user_text,
+            media=media)
     async for chunk in app.state.backend.stream(
         system_prompt, history, samples, instruction,
-        _reply_tokens(max_new_tokens), user_image=image_bytes, user_text=user_text,
+        _reply_tokens(max_new_tokens), user_image=image_bytes, user_text=user_text, media=media,
     ):
         timer.mark_first_token()
         timer.add_token()  # chunk-granular; refined to token count at finish
@@ -264,7 +268,8 @@ async def turn_events(session_id: str, samples, instruction: str, timer: TurnTim
                       transcribe: bool = False, asr_engine: str = "", speak: bool = False, engine: str = "",
                       image_bytes: bytes | None = None, state: TurnState | None = None,
                       commit: bool = True, llm_input: str = "", user_note: str = "",
-                      debug_prompt: bool = False, max_new_tokens: int | None = None):
+                      debug_prompt: bool = False, max_new_tokens: int | None = None,
+                      media: Media | None = None):
     """Run one turn and yield ``(event, data)`` pairs.
 
     Events: ``transcript`` (user's words, if requested), ``token`` (text),
@@ -285,7 +290,8 @@ async def turn_events(session_id: str, samples, instruction: str, timer: TurnTim
     try:
         async for item in _reply_events(session_id, samples, instruction, timer, state, heard,
                                         llm_text=llm_text, speak=speak, engine=engine,
-                                        image_bytes=image_bytes, max_new_tokens=max_new_tokens):
+                                        image_bytes=image_bytes, max_new_tokens=max_new_tokens,
+                                        media=media):
             yield item
     finally:
         _drop(heard)
@@ -310,7 +316,7 @@ async def turn_events(session_id: str, samples, instruction: str, timer: TurnTim
 async def _reply_events(session_id: str, samples, instruction: str, timer: TurnTimer,
                         state: TurnState, heard: asyncio.Task[None] | None, *, llm_text: str | None,
                         speak: bool, engine: str, image_bytes: bytes | None,
-                        max_new_tokens: int | None = None):
+                        max_new_tokens: int | None = None, media: Media | None = None):
     """The ``transcript``, ``token`` and ``audio`` events of one turn.
 
     The transcript goes out as soon as it is ready, which is often after the
@@ -345,7 +351,7 @@ async def _reply_events(session_id: str, samples, instruction: str, timer: TurnT
                          "server_ms": round(t["server_ms"], 1) if "server_ms" in t else None}
 
     async for chunk in _stream_reply(session_id, samples, instruction, timer, state, image_bytes, llm_text,
-                                     max_new_tokens):
+                                     max_new_tokens, media):
         if not shown and heard.done():
             yield _transcript()
         yield "token", {"text": chunk}
@@ -376,28 +382,97 @@ async def _read_image(image: UploadFile | None) -> bytes | None:
     return data or None
 
 
+MAX_IMAGES = 32
+MAX_VIDEO_FRAMES = 32  # Gemma 4 samples a video down to 32 frames anyway
+MAX_LABEL_CHARS = 64
+
+
+async def _read_media(images: list[UploadFile] | None, image_labels: str, max_soft_tokens: int | None,
+                      video: list[UploadFile] | None, video_fps: float | None) -> tuple[bytes | None, Media | None]:
+    """Read the visual input of a /chat or /chat/stream request.
+
+    Returns ``(first_image, media)``. A request with at most one image and
+    none of the other fields gives ``media=None``: the single image then takes
+    exactly the path it always took. ``first_image`` is what the session
+    history keeps."""
+    datas = [d for d in [await f.read() for f in images or []] if d]
+    if len(datas) > MAX_IMAGES:
+        raise HTTPException(400, f"at most {MAX_IMAGES} images per request, got {len(datas)}")
+
+    labels = None
+    if image_labels:
+        try:
+            labels = json.loads(image_labels)
+        except ValueError:
+            raise HTTPException(400, "image_labels must be a JSON list of strings") from None
+        if not isinstance(labels, list) or not all(isinstance(x, str) for x in labels):
+            raise HTTPException(400, "image_labels must be a JSON list of strings")
+        if len(labels) != len(datas):
+            raise HTTPException(400, f"image_labels has {len(labels)} entries for {len(datas)} images")
+        if any(len(x) > MAX_LABEL_CHARS for x in labels):
+            raise HTTPException(400, f"each image label is at most {MAX_LABEL_CHARS} characters")
+
+    if max_soft_tokens is not None and max_soft_tokens not in SOFT_TOKEN_BUDGETS:
+        raise HTTPException(400, f"max_soft_tokens must be one of {list(SOFT_TOKEN_BUDGETS)}")
+
+    vids = [d for d in [await f.read() for f in video or []] if d]
+    video_file, frames = None, []
+    if len(vids) == 1 and vids[0][:3] != b"\xff\xd8\xff":
+        video_file = vids[0]                 # one video file (mp4, webm)
+    elif vids:
+        if not all(v[:3] == b"\xff\xd8\xff" for v in vids):
+            raise HTTPException(400, "video is one video file or a list of JPEG frames")
+        if len(vids) > MAX_VIDEO_FRAMES:
+            raise HTTPException(400, f"at most {MAX_VIDEO_FRAMES} video frames, got {len(vids)}")
+        frames = vids
+    if video_fps is not None and not 0 < video_fps <= 60:
+        raise HTTPException(400, "video_fps must be in (0, 60]")
+    if (video_file is not None or frames) and app.state.backend.name != "vllm":
+        raise HTTPException(400, "video needs BACKEND=vllm")
+    if max_soft_tokens is not None and app.state.backend.name != "vllm":
+        raise HTTPException(400, "max_soft_tokens needs BACKEND=vllm")
+
+    first = datas[0] if datas else None
+    if len(datas) <= 1 and labels is None and max_soft_tokens is None and video_file is None and not frames:
+        return first, None
+    return first, Media(images=datas, labels=labels, max_soft_tokens=max_soft_tokens, video=video_file,
+                        video_frames=frames, video_fps=video_fps if frames else None)
+
+
 @app.post("/chat", response_model=ChatResponse)
 async def chat(audio: UploadFile, session_id: str = Form(None), instruction: str = Form(""),
                transcribe: bool = Form(False), asr_engine: str = Form(""), llm_input: str = Form(""),
-               image: UploadFile = File(None), max_new_tokens: int | None = Form(None)):
+               image: list[UploadFile] | None = File(None), max_new_tokens: int | None = Form(None),
+               image_labels: str = Form(""), max_soft_tokens: int | None = Form(None),
+               video: list[UploadFile] | None = File(None), video_fps: float | None = Form(None)):
     """One turn, whole reply as JSON. ``max_new_tokens`` (optional, clamped to
     1..1024) raises or lowers the reply budget for this request only; without
-    it the settings default (256) applies."""
+    it the settings default (256) applies.
+
+    Visual input (all optional): ``image`` may be repeated (up to 32, in order);
+    ``image_labels`` is a JSON list with one short string per image, put as text
+    before it (e.g. ``["-2.5s", "now"]``); ``max_soft_tokens`` (70, 140, 280,
+    560 or 1120) is the vision budget of every image in the request; ``video``
+    is one video file or up to 32 JPEG frames (repeated field), ``video_fps``
+    apart (default 1). Without these fields a request behaves as before."""
     sid = session_id or uuid.uuid4().hex
     audio_bytes = await audio.read()
     if not audio_bytes:
         raise HTTPException(400, "empty audio upload")
 
-    image_bytes = await _read_image(image)
+    image_bytes, media = await _read_media(image, image_labels, max_soft_tokens, video, video_fps)
     decoded, timer = _decode(audio_bytes)
     state = TurnState()
     llm_text, heard = await _hear(decoded.samples, instruction, timer, state, transcribe=transcribe,
                                   asr_engine=asr_engine, llm_input=llm_input)
     try:
         async for _ in _stream_reply(sid, decoded.samples, instruction, timer, state, image_bytes, llm_text,
-                                     max_new_tokens):
+                                     max_new_tokens, media):
             pass
         await _heard(heard)
+    except openai.BadRequestError as exc:
+        # e.g. images that don't fit the model context: the caller's fault, not ours.
+        raise HTTPException(400, f"model rejected the request: {exc.message}") from None
     finally:
         _drop(heard)
 
@@ -420,17 +495,20 @@ def _sse_turn(sid: str, decoded: DecodedAudio, timer: TurnTimer, instruction: st
 @app.post("/chat/stream")
 async def chat_stream(audio: UploadFile, session_id: str = Form(None), instruction: str = Form(""),
                       transcribe: bool = Form(False), asr_engine: str = Form(""), llm_input: str = Form(""),
-                      image: UploadFile = File(None), max_new_tokens: int | None = Form(None)):
-    """Like /chat, streamed as SSE. Takes the same optional ``max_new_tokens``."""
+                      image: list[UploadFile] | None = File(None), max_new_tokens: int | None = Form(None),
+                      image_labels: str = Form(""), max_soft_tokens: int | None = Form(None),
+                      video: list[UploadFile] | None = File(None), video_fps: float | None = Form(None)):
+    """Like /chat, streamed as SSE. Takes the same optional fields."""
     sid = session_id or uuid.uuid4().hex
     audio_bytes = await audio.read()
     if not audio_bytes:
         raise HTTPException(400, "empty audio upload")
 
-    image_bytes = await _read_image(image)
+    image_bytes, media = await _read_media(image, image_labels, max_soft_tokens, video, video_fps)
     decoded, timer = _decode(audio_bytes)
     return _sse_turn(sid, decoded, timer, instruction, transcribe=transcribe, asr_engine=asr_engine,
-                     llm_input=llm_input, image_bytes=image_bytes, max_new_tokens=max_new_tokens)
+                     llm_input=llm_input, image_bytes=image_bytes, max_new_tokens=max_new_tokens,
+                     media=media)
 
 
 @app.post("/converse")

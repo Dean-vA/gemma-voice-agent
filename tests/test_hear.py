@@ -16,7 +16,8 @@ class FakeBackend:
         self.calls: list[str] = []
         self.budgets: list[int] = []        # max_new_tokens of each reply call
 
-    async def stream(self, system, history, samples, instruction, max_new_tokens, user_image=None, user_text=None):
+    async def stream(self, system, history, samples, instruction, max_new_tokens, user_image=None, user_text=None,
+                     media=None):
         if system == main._ASR_SYSTEM:      # Gemma as the transcriber
             self.calls.append("asr")
             await asyncio.sleep(0.05)
@@ -149,7 +150,8 @@ def _post_chat(**form):
     import io
     audio = UploadFile(io.BytesIO(_wav()), filename="a.wav")
     return asyncio.run(main.chat(audio=audio, session_id="s", instruction="", transcribe=False,
-                                 asr_engine="", llm_input="audio", image=None, **form))
+                                 asr_engine="", llm_input="audio", image=None, image_labels="",
+                                 max_soft_tokens=None, video=None, video_fps=None, **form))
 
 
 def test_reply_budget_defaults_to_settings(gateway):
