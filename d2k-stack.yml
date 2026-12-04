@@ -41,7 +41,7 @@ services:
     volumes:
       - hf-cache:/root/.cache/huggingface
   gemma-gateway:
-    image: ghcr.io/dean-va/gemma-gateway:2026-11-04
+    image: ghcr.io/dean-va/gemma-gateway:2026-12-04
     environment:
       BUAS_GPU_MEMORY: "4096"
       BACKEND: vllm
