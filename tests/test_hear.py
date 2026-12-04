@@ -14,6 +14,7 @@ class FakeBackend:
     def __init__(self, name: str = "vllm") -> None:
         self.name = name
         self.calls: list[str] = []
+        self.budgets: list[int] = []        # max_new_tokens of each reply call
 
     async def stream(self, system, history, samples, instruction, max_new_tokens, user_image=None, user_text=None):
         if system == main._ASR_SYSTEM:      # Gemma as the transcriber
@@ -22,6 +23,7 @@ class FakeBackend:
             yield "hello robot"
             return
         self.calls.append(f"reply:{user_text}")
+        self.budgets.append(max_new_tokens)
         for word in ("Hi ", "there."):
             await asyncio.sleep(0.01)
             yield word
@@ -127,3 +129,50 @@ def test_dropped_turn_cancels_its_transcript(gateway):
     asyncio.run(run())
     assert asr.cancelled
     assert state.user_text == ""             # not overwritten later
+
+
+# --- per-request reply budget (max_new_tokens) -------------------------------
+
+def _wav(seconds: float = 0.5) -> bytes:
+    import io, wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(bytes(2) * int(16000 * seconds))
+    return buf.getvalue()
+
+
+def _post_chat(**form):
+    from starlette.datastructures import UploadFile
+    import io
+    audio = UploadFile(io.BytesIO(_wav()), filename="a.wav")
+    return asyncio.run(main.chat(audio=audio, session_id="s", instruction="", transcribe=False,
+                                 asr_engine="", llm_input="audio", image=None, **form))
+
+
+def test_reply_budget_defaults_to_settings(gateway):
+    backend = FakeBackend()
+    gateway(backend=backend)
+    _events()
+    _post_chat(max_new_tokens=None)
+    assert backend.budgets == [get_settings().max_new_tokens] * 2 == [256, 256]
+
+
+@pytest.mark.parametrize("asked, used", [(800, 800), (5000, 1024), (0, 1), (-3, 1), (1, 1), (1024, 1024)])
+def test_reply_budget_per_request_is_clamped(gateway, asked, used):
+    backend = FakeBackend()
+    gateway(backend=backend)
+    _events(max_new_tokens=asked)               # /chat/stream and /converse path
+    reply = _post_chat(max_new_tokens=asked)    # /chat
+    assert reply.reply == "Hi there."
+    assert backend.budgets == [used, used]
+
+
+def test_reply_budget_leaves_gemma_asr_alone(gateway):
+    backend = FakeBackend(name="transformers")
+    gateway(backend=backend)
+    _events(transcribe=True, asr_engine="gemma", max_new_tokens=900)
+    assert backend.calls == ["asr", "reply:None"]
+    assert backend.budgets == [900]
