@@ -212,9 +212,23 @@ def _drop(heard: asyncio.Task[None] | None) -> None:
         heard.cancel()
 
 
+MAX_NEW_TOKENS_LIMIT = 1024
+
+
+def _reply_tokens(requested: int | None) -> int:
+    """Token budget for one reply: the settings default unless the request
+    asks for another, clamped to 1..MAX_NEW_TOKENS_LIMIT."""
+    if requested is None:
+        return app.state.settings.max_new_tokens
+    return max(1, min(MAX_NEW_TOKENS_LIMIT, requested))
+
+
 async def _stream_reply(session_id: str, samples, instruction: str, timer: TurnTimer,
-                        state: TurnState, image_bytes: bytes | None = None, user_text: str | None = None):
-    """Stream the reply to one spoken turn, collecting chunks in ``state.parts``."""
+                        state: TurnState, image_bytes: bytes | None = None, user_text: str | None = None,
+                        max_new_tokens: int | None = None):
+    """Stream the reply to one spoken turn, collecting chunks in ``state.parts``.
+
+    ``max_new_tokens`` overrides the settings default for this reply only."""
     settings = app.state.settings
     history = SESSIONS.setdefault(session_id, [])
     system_prompt = PERSONAS.get(session_id) or settings.system_prompt
@@ -223,7 +237,7 @@ async def _stream_reply(session_id: str, samples, instruction: str, timer: TurnT
             system_prompt, history, samples, instruction, user_image=image_bytes, user_text=user_text)
     async for chunk in app.state.backend.stream(
         system_prompt, history, samples, instruction,
-        settings.max_new_tokens, user_image=image_bytes, user_text=user_text,
+        _reply_tokens(max_new_tokens), user_image=image_bytes, user_text=user_text,
     ):
         timer.mark_first_token()
         timer.add_token()  # chunk-granular; refined to token count at finish
@@ -250,7 +264,7 @@ async def turn_events(session_id: str, samples, instruction: str, timer: TurnTim
                       transcribe: bool = False, asr_engine: str = "", speak: bool = False, engine: str = "",
                       image_bytes: bytes | None = None, state: TurnState | None = None,
                       commit: bool = True, llm_input: str = "", user_note: str = "",
-                      debug_prompt: bool = False):
+                      debug_prompt: bool = False, max_new_tokens: int | None = None):
     """Run one turn and yield ``(event, data)`` pairs.
 
     Events: ``transcript`` (user's words, if requested), ``token`` (text),
@@ -271,7 +285,7 @@ async def turn_events(session_id: str, samples, instruction: str, timer: TurnTim
     try:
         async for item in _reply_events(session_id, samples, instruction, timer, state, heard,
                                         llm_text=llm_text, speak=speak, engine=engine,
-                                        image_bytes=image_bytes):
+                                        image_bytes=image_bytes, max_new_tokens=max_new_tokens):
             yield item
     finally:
         _drop(heard)
@@ -295,7 +309,8 @@ async def turn_events(session_id: str, samples, instruction: str, timer: TurnTim
 
 async def _reply_events(session_id: str, samples, instruction: str, timer: TurnTimer,
                         state: TurnState, heard: asyncio.Task[None] | None, *, llm_text: str | None,
-                        speak: bool, engine: str, image_bytes: bytes | None):
+                        speak: bool, engine: str, image_bytes: bytes | None,
+                        max_new_tokens: int | None = None):
     """The ``transcript``, ``token`` and ``audio`` events of one turn.
 
     The transcript goes out as soon as it is ready, which is often after the
@@ -329,7 +344,8 @@ async def _reply_events(session_id: str, samples, instruction: str, timer: TurnT
                          "synth_ms": round(t["client_ms"], 1),
                          "server_ms": round(t["server_ms"], 1) if "server_ms" in t else None}
 
-    async for chunk in _stream_reply(session_id, samples, instruction, timer, state, image_bytes, llm_text):
+    async for chunk in _stream_reply(session_id, samples, instruction, timer, state, image_bytes, llm_text,
+                                     max_new_tokens):
         if not shown and heard.done():
             yield _transcript()
         yield "token", {"text": chunk}
@@ -363,7 +379,10 @@ async def _read_image(image: UploadFile | None) -> bytes | None:
 @app.post("/chat", response_model=ChatResponse)
 async def chat(audio: UploadFile, session_id: str = Form(None), instruction: str = Form(""),
                transcribe: bool = Form(False), asr_engine: str = Form(""), llm_input: str = Form(""),
-               image: UploadFile = File(None)):
+               image: UploadFile = File(None), max_new_tokens: int | None = Form(None)):
+    """One turn, whole reply as JSON. ``max_new_tokens`` (optional, clamped to
+    1..1024) raises or lowers the reply budget for this request only; without
+    it the settings default (256) applies."""
     sid = session_id or uuid.uuid4().hex
     audio_bytes = await audio.read()
     if not audio_bytes:
@@ -375,7 +394,8 @@ async def chat(audio: UploadFile, session_id: str = Form(None), instruction: str
     llm_text, heard = await _hear(decoded.samples, instruction, timer, state, transcribe=transcribe,
                                   asr_engine=asr_engine, llm_input=llm_input)
     try:
-        async for _ in _stream_reply(sid, decoded.samples, instruction, timer, state, image_bytes, llm_text):
+        async for _ in _stream_reply(sid, decoded.samples, instruction, timer, state, image_bytes, llm_text,
+                                     max_new_tokens):
             pass
         await _heard(heard)
     finally:
@@ -400,7 +420,8 @@ def _sse_turn(sid: str, decoded: DecodedAudio, timer: TurnTimer, instruction: st
 @app.post("/chat/stream")
 async def chat_stream(audio: UploadFile, session_id: str = Form(None), instruction: str = Form(""),
                       transcribe: bool = Form(False), asr_engine: str = Form(""), llm_input: str = Form(""),
-                      image: UploadFile = File(None)):
+                      image: UploadFile = File(None), max_new_tokens: int | None = Form(None)):
+    """Like /chat, streamed as SSE. Takes the same optional ``max_new_tokens``."""
     sid = session_id or uuid.uuid4().hex
     audio_bytes = await audio.read()
     if not audio_bytes:
@@ -409,7 +430,7 @@ async def chat_stream(audio: UploadFile, session_id: str = Form(None), instructi
     image_bytes = await _read_image(image)
     decoded, timer = _decode(audio_bytes)
     return _sse_turn(sid, decoded, timer, instruction, transcribe=transcribe, asr_engine=asr_engine,
-                     llm_input=llm_input, image_bytes=image_bytes)
+                     llm_input=llm_input, image_bytes=image_bytes, max_new_tokens=max_new_tokens)
 
 
 @app.post("/converse")

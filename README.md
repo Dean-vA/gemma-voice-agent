@@ -110,7 +110,7 @@ Things that differ from the Docker stack:
 
 | Endpoint        | Purpose                                                            |
 |-----------------|-------------------------------------------------------------------|
-| `POST /chat`        | multipart `audio` (+ optional `session_id`, `instruction`, `image`) → `{reply, metrics}` |
+| `POST /chat`        | multipart `audio` (+ optional `session_id`, `instruction`, `image`, `max_new_tokens`) → `{reply, metrics}` |
 | `POST /chat/stream` | same input → **SSE** token stream + final metrics                 |
 | `POST /converse`    | same input (+ `engine`) → **SSE** text + sentence-chunked TTS audio |
 | `POST /transcribe`  | `audio` + `engine` (`gemma` \| `parakeet`) → `{text, ms}` (+ WER given `reference`) |
@@ -122,6 +122,17 @@ Example:
 
 ```bash
 curl -F audio=@samples/hello.wav -F session_id=demo http://localhost:8000/chat
+```
+
+`max_new_tokens` (optional, `/chat` and `/chat/stream`) sets the reply budget for
+that one request, clamped to 1..1024. Without it the `MAX_NEW_TOKENS` setting (256)
+applies, so voice replies and their latency are unchanged. Use it for long
+structured output, e.g. a JSON scene description of a crowded image:
+
+```bash
+curl -F audio=@silence.wav -F llm_input=audio -F max_new_tokens=800 \
+     -F image=@crowd.jpg -F instruction="Describe each person as JSON." \
+     http://localhost:8000/chat
 ```
 
 ### Streamed voice loop (`/ws/converse`)
@@ -221,7 +232,7 @@ switching `BACKEND` and re-running.
 | `QUANT_MODE` | transformers backend: `qat` \| `bnb4` \| `bf16` |
 | `MAX_AUDIO_SECONDS` | per-clip cap (model limit is 30 s) |
 | `MAX_HISTORY_TURNS` | conversation memory depth |
-| `MAX_NEW_TOKENS` | reply length cap |
+| `MAX_NEW_TOKENS` | reply length cap (default 256; `/chat` and `/chat/stream` can override per request, up to 1024) |
 | `SYSTEM_PROMPT` | keep short + stable to maximize prefix-cache hits |
 | `VAD_*`, `SMART_TURN*`, `REOPEN_MS` | streamed-loop turn detection (see `.env.example`) |
 | `ASR_ENGINE`, `PARAKEET*` | transcript engine and whether Parakeet is loaded |
